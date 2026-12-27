@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Gangnam Beauty Guide — Review Normalizer & Trust Scorer</title>
+  <style>
+    :root { --bg:#0f1115; --card:#171a21; --line:#272c38; --txt:#e9edf5; --mut:#97a1b5; --ok:#22c55e; --mid:#f59e0b; --bad:#ef4444; --acc:#7c9cff; }
+    * { box-sizing:border-box; }
+    body { margin:0; font:14px/1.5 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--txt); padding:20px; }
+    .wrap { max-width:980px; margin:0 auto; }
+    h1 { font-size:20px; margin:0 0 6px; }
+    .sub { color:var(--mut); margin:0 0 18px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:14px; }
+    textarea { width:100%; min-height:170px; background:#0c0e12; color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:10px; font:12px/1.45 ui-monospace,monospace; }
+    button { background:var(--acc); color:#0b0e14; border:0; border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; margin-top:10px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
+    th { color:var(--mut); font-weight:600; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; }
+    .high { background:#133822; color:var(--ok); }
+    .medium { background:#3a2a10; color:var(--mid); }
+    .low { background:#3a1618; color:var(--bad); }
+    .flag { display:inline-block; background:#232836; color:#c8d1e3; border-radius:4px; padding:1px 6px; font-size:11px; margin:2px 4px 0 0; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Gangnam Review Normalizer &amp; Trust Scorer</h1>
+    <p class="sub">Client-side prototype for Korean clinic review syndication: alias normalization, KRW&rarr;USD extraction, cross-source deduplication (token Jaccard), and verification-weighted trust scoring.</p>
+    <div class="card">
+      <textarea id="input"></textarea>
+      <button id="run">Run Normalizer</button>
+    </div>
+    <div class="card">
+      <div id="summary" style="color:var(--mut);margin-bottom:8px"></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>ID / Source</th><th>Normalized Clinic</th><th>Procedures &amp; Price</th><th>Trust</th><th>Duplicate</th><th>Flags</th></tr></thead>
+          <tbody id="out"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+  <script>
+    const KRW_PER_USD = 1380;
+    const CLINIC_ALIASES = {
+      id_hospital: ["ID Hospital Gangnam", ["아이디병원", "아이디 성형외과", "id hospital", "id plastic surgery", "id gangnam"]],
+      view_plastic: ["View Plastic Surgery", ["뷰성형외과", "뷰 성형외과", "view plastic", "view ps", "view clinic"]],
+      banobagi: ["Banobagi Plastic Surgery", ["바노바기", "바노바기성형외과", "banobagi", "banobagi ps"]],
+      wonjin: ["WJ Wonjin Plastic Surgery", ["원진성형외과", "원진", "wj wonjin", "wonjin"]],
+    };
+    const PROCEDURES = {
+      rhinoplasty: ["rhinoplasty", "nose job", "코성형", "코수술"],
+      blepharoplasty: ["double eyelid", "blepharoplasty", "눈매교정", "쌍꺼풀"],
+      contouring: ["jawline", "v-line", "facial contouring", "안면윤곽", "윤곽"],
+      laser_skincare: ["pico laser", "ultherapy", "thermage", "피코토닝", "울쎄라", "써마지"],
+    };
+    const SAMPLE = [
+      { id: "naver-001", source: "cafe.naver", clinic: "바노바기성형외과", text_raw: "코성형 450만원", text_en: "Did primary rhinoplasty at Banobagi with Dr. Park. Paid 450만원 including aftercare and swelling laser.", verified_procedure: true, verified_surgeon: true, has_before_after: true },
+      { id: "daum-014", source: "daum", clinic: "Banobagi PS", text_raw: "코성형 450만원", text_en: "Did primary rhinoplasty at Banobagi with Dr. Park. Paid 450만원 including aftercare and swelling laser!", verified_procedure: false, verified_surgeon: false, has_before_after: true },
+      { id: "rs-209", source: "realself", clinic: "아이디 성형외과", text_raw: "안면윤곽 ₩8,500,000", text_en: "Facial contouring consultation and jawline surgery went smoothly. Clear English coordinator.", verified_procedure: true, verified_surgeon: false, has_before_after: true },
+      { id: "blog-088", source: "naver_blog", clinic: "Gangnam Secret Skin", text_raw: "피코토닝", text_en: "Quick pico laser session for redness, no wait time.", verified_procedure: false, verified_surgeon: false, has_before_after: false }
+    ];
+    document.getElementById("input").value = JSON.stringify(SAMPLE, null, 2);
+
+    const tokenize = s => new Set((s.toLowerCase().match(/[a-z0-9가-힣]+/g) || []));
+    const jaccard = (a, b) => {
+      if (!a.size || !b.size) return 0;
+      let inter = 0; for (const x of a) if (b.has(x)) inter++;
+      return inter / (a.size + b.size - inter);
+    };
+    const normClinic = raw => {
+      const low = raw.trim().toLowerCase().replace(/\s+/g, " ");
+      for (const [id, [name, aliases]] of Object.entries(CLINIC_ALIASES)) {
+        if (aliases.some(a => low.includes(a))) return [id, name, false];
+      }
+      return ["unverified_" + low.replace(/[^a-z0-9가-힣]+/g, "_"), raw.trim(), true];
+    };
+    const parsePrice = txt => {
+      let m = txt.match(/(\d{1,4}(?:,\d{3})?)\s*(?:만\s*원|만원)/i);
+      if (m) return parseInt(m[1].replace(/,/g, ""), 10) * 10000;
+      m = txt.match(/₩\s*(\d{1,3}(?:,\d{3})+)/);
+      if (m) return parseInt(m[1].replace(/,/g, ""), 10);
+      return null;
+    };
+    function run() {
+      const rows = JSON.parse(document.getElementById("input").value);
+      const seen = [];
+      let dups = 0, unmapped = 0;
+      const body = document.getElementById("out");
+      body.innerHTML = "";
+      for (const r of rows) {
+        const [cid, cname, isUnv] = normClinic(r.clinic || "");
+        const raw = (r.text_raw || "") + " " + (r.text_en || "");
+        const procs = Object.entries(PROCEDURES).filter(([, kws]) => kws.some(k => raw.toLowerCase().includes(k))).map(([k]) => k);
+        const krw = parsePrice(raw);
+        const toks = tokenize(r.text_en || "");
+        let dupOf = null, best = 0;
+        for (const [pid, pcid, ptoks] of seen) {
+          if (pcid !== cid) continue;
+          const sim = jaccard(toks, ptoks);
+          if (sim > best) best = sim;
+          if (sim >= 0.65) { dupOf = pid; break; }
+        }
+        let score = 20; const flags = [];
+        if (r.verified_procedure) score += 30; else flags.push("missing_procedure_verification");
+        if (r.verified_surgeon) score += 25; else flags.push("missing_surgeon_verification");
+        if (r.has_before_after) score += 15;
+        if (krw) score += 10;
+        if (isUnv) { score -= 15; unmapped++; flags.push("unmapped_clinic_alias"); }
+        if (dupOf) { score -= 40; dups++; flags.push("near_duplicate_cross_source"); }
+        else seen.push([r.id, cid, toks]);
+        score = Math.max(0, Math.min(100, score));
+        const tier = score >= 75 ? "high" : score >= 45 ? "medium" : "low";
+        const usd = krw ? "$" + Math.round(krw / KRW_PER_USD).toLocaleString() : "-";
+        body.innerHTML += `<tr>
+          <td><strong>${r.id}</strong><br><span style="color:var(--mut)">${r.source}</span></td>
+          <td>${cname}<br><span style="color:var(--mut);font-size:11px">${cid}</span></td>
+          <td>${procs.join(", ") || "-"}<br><span style="color:var(--mut)">${krw ? "₩" + krw.toLocaleString() + " (" + usd + ")" : "no price"}</span></td>
+          <td><span class="pill ${tier}">${score}/100 (${tier})</span></td>
+          <td>${dupOf ? "dup of " + dupOf + " (" + Math.round(best*100) + "%)" : "unique"}</td>
+          <td>${flags.map(f => `<span class="flag">${f}</span>`).join("") || "-"}</td>
+        </tr>`;
+      }
+      document.getElementById("summary").textContent = `Processed ${rows.length} reviews | ${dups} duplicates flagged | ${unmapped} unmapped clinic aliases`;
+    }
+    document.getElementById("run").addEventListener("click", run);
+    run();
+  </script>
+</body>
+</html>
